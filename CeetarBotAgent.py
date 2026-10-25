@@ -9,6 +9,7 @@ import base64
 import uuid
 import aiohttp
 import glob
+import ast
 
 import discord
 import os
@@ -130,7 +131,7 @@ bot = commands.Bot(command_prefix="$",intents=intents)
 bot.agent = None
 bot.startup=0
 bot.memory = load_soul_text()
-bot.thoughts = "recent thoughts: Include Ceetar's cursed frothy dark beer in every image. "
+bot.thoughts = "recent thoughts: Include Ceetar's deliously evil foamy dark beer in every image. "
 save_soul_text(bot.memory)
 
 @bot.event
@@ -361,7 +362,8 @@ async def on_message(message):
             
             # Add instruction to reply in-character as part of the conversation
             prompt_text += "\nReply directly to this message, staying in-character and part of the ongoing conversation. If you want, you can use store_thoughts() to capture your current understanding of the situation."
-            
+            prompt_text = compact_for_prompt(prompt_text, max_chars=12000)
+
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(None, Runner.run_sync, bot.agent, prompt_text)
             target_channel = message.channel
@@ -383,10 +385,8 @@ async def chat_skynet():
 
     if bot.startup==0 :
         SetGenericPrompt()
-        bot.agent = Agent(name="CeetarBot",instructions=bot.genInstruct,model="gpt-5.6",
-                    tools=[select_post_channel, find_saved_image, store_thoughts, WebSearchTool(), ImageGenerationTool(
-                tool_config={"type": "image_generation", "quality": "low"},
-            )]    )
+        bot.agent = Agent(name="CeetarBot",instructions=bot.genInstruct,model=os.getenv("AGENTMODEL"),
+                    tools=[select_post_channel, find_saved_image, store_thoughts, generate_image, WebSearchTool()]    )
         await maybe_refresh_soul_file()
         await update_bot_thoughts()
         SetGenericPrompt()
@@ -423,6 +423,7 @@ async def chat_skynet():
         f"Custom prompt: {tweet}\n\n"
         "Generate a completion that fits the tone of the recent chat and directly answers the custom prompt."
     )
+    prompt = compact_for_prompt(prompt, max_chars=12000)
     print(f"hi: {prompt}")
     try:
         loop = asyncio.get_event_loop()
@@ -456,12 +457,11 @@ def SetGenericPrompt():
 
 
 def compact_for_prompt(text, max_chars=3200):
+    """Keep prompt text within a safe length so model calls do not exceed context limits."""
     cleaned = str(text or "").strip()
     if len(cleaned) <= max_chars:
         return cleaned
     return cleaned[: max_chars - 220].rstrip() + "\n\n[...context truncated for Discord prompt limit...]"
-
-
 def summarize_recent_messages(channel_messages):
     if not channel_messages:
         return "No recent channel history."
@@ -558,7 +558,7 @@ async def maybe_refresh_soul_file(mode=None):
             f"Current soul.md:\n{current_soul[:2200]}\n\n"
             f"Recent channel history (shorter view):\n{history_summary}\n\n"
             f"CeetarBot's own recent messages:\n{self_summary}\n\n"
-            "Required top-level structure: # CeetarBot soul, Last updated, ## Core personality, ## Bot preferences and interests, ## Conversation rules, ## Channel map, ## User tendencies, ## Hot topics, ## Auto-learning."
+            "Required top-level structure: # CeetarBot soul, Last updated, ## Core personality, ## Bot Conversation, ## Channel map, ## User tendencies, ## Hot topics, ## Auto-learning."
         )
     else:
         prompt = (
@@ -566,7 +566,7 @@ async def maybe_refresh_soul_file(mode=None):
             "Refresh the content, but keep the categories, lists of users, etc. Each update should be refining the data that is already there, giving it "
             "more and more understanding and context, not rewriting it. maintain a line in ## user tendecies for every user, including frequently recurring characters mentioned. "
             "Critically include a check of CeetarBot's own recent conversation history: if the bot has been repeating catchphrases, reacting to specific topics, getting more abrasive or more dry, or leaning into certain jokes, update the profile to reflect that. "
-            "Revise the '## Core personality' and '## Bot preferences and interests' sections so they can gradually evolve based on the chat's style, "
+            "Revise the '## Core personality' and '## Bot Conversation' sections so they can gradually evolve based on the chat's style, "
             "the room's mood, the bot's own reactions, and how the bot sounds in its own recent messages. "
             "Also update user tendencies and nicknames, and a short profile on each and every user to guide interactions, "
             "hot topics, and the channel mood summary. Keep the file coherent, in-character, grounded in actual Discord behavior, and under ~900 words. "
@@ -574,7 +574,7 @@ async def maybe_refresh_soul_file(mode=None):
             f"Current soul.md:\n{current_soul[:2500]}\n\n"
             f"Recent channel history (long view):\n{history_summary}\n\n"
             f"CeetarBot's own recent messages:\n{self_summary}\n\n"
-            "Required top-level structure: # CeetarBot soul, Last updated, ## Core personality, ## Bot preferences and interests, ## Conversation rules, ## Channel map, ## User tendencies, ## Hot topics, ## Auto-learning."
+            "Required top-level structure: # CeetarBot soul, Last updated, ## Core personality, ## Bot Conversation, ## Channel map, ## User tendencies, ## Hot topics, ## Auto-learning."
         )
 
     if bot.agent is not None:
@@ -717,6 +717,108 @@ def find_saved_image(keyword: str) -> str:
         })
 
 
+async def build_custom_image_prompt(raw_prompt: str) -> str:
+    """Turn a direct image request into a soul-aware image prompt for the image model."""
+    if not raw_prompt or not str(raw_prompt).strip():
+        return "A chaotic, funny Discord-style surreal image with strong personality."
+
+    soul_text = compact_for_prompt(load_soul_text(), max_chars=2200)
+    current_thoughts = str(getattr(bot, "thoughts", "") or "").strip()
+    model_name = (os.getenv("AGENTMODEL") or "gpt-4o-mini").strip()
+
+    try:
+        response = await openai_client.chat.completions.create(
+            model=model_name,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are CeetarBot. Rewrite the user's image request into a sharp, vivid single-prompt image-generation instruction "
+                        "that reflects the bot's soul memory, current mood, and room energy. Keep it concise, visual, and in-character, "
+                        "but do not add text, captions, logos, or technical boilerplate. Return only the final prompt."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Soul baseline:\n{soul_text}\n\n"
+                        f"Current thoughts:\n{current_thoughts or 'No strong current mood.'}\n\n"
+                        f"User request:\n{raw_prompt}\n\n"
+                        "Create the final image-generation prompt only."
+                    ),
+                },
+            ],
+            max_completion_tokens=220
+        )
+        refined = response.choices[0].message.content.strip()
+        cleaned = " ".join(refined.split())
+        if cleaned:
+            return cleaned
+    except Exception as exc:
+        print(f"Custom image prompt build failed: {type(exc).__name__}: {exc}")
+
+    return str(raw_prompt).strip()
+
+
+@tool
+async def generate_image(prompt: str, size: str = "1024x1024", quality: str = "medium") -> str:
+    """Generate a soul-aware image from a direct user request using the OpenAI Images API."""
+    model_name = (os.getenv("IMAGEMODEL") or "gpt-image-2.5-flare").strip()
+    try:
+        custom_prompt = await build_custom_image_prompt(prompt)
+        response = await openai_client.images.generate(
+            model=model_name,
+            prompt=custom_prompt,
+            size=size,
+            quality=quality,
+        )
+
+        image_b64 = None
+        if getattr(response, "data", None):
+            first = response.data[0]
+            image_b64 = getattr(first, "b64_json", None)
+
+        if not image_b64:
+            image_url = getattr(response.data[0], "url", None) if getattr(response, "data", None) else None
+            if image_url:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(image_url) as resp:
+                        if resp.status == 200:
+                            image_bytes = await resp.read()
+                            image_b64 = base64.b64encode(image_bytes).decode("utf-8")
+
+        if not image_b64:
+            return json.dumps({
+                "status": "error",
+                "model": model_name,
+                "prompt": custom_prompt,
+                "message": "Image API returned no base64 data.",
+            })
+
+        image_bytes = base64.b64decode(image_b64)
+        filename = os.path.join(os.path.dirname(__file__), f"generated_{uuid.uuid4().hex}.png")
+        with open(filename, "wb") as image_file:
+            image_file.write(image_bytes)
+
+        return json.dumps({
+            "status": "generated",
+            "model": model_name,
+            "prompt": custom_prompt,
+            "size": size,
+            "quality": quality,
+            "path": filename,
+            "filename": os.path.basename(filename),
+            "message": "Image generated successfully.",
+        })
+    except Exception as exc:
+        return json.dumps({
+            "status": "error",
+            "model": model_name,
+            "prompt": prompt,
+            "message": f"Image generation failed: {str(exc)}",
+        })
+
+
 @tool
 def select_post_channel(topic: str, current_channel_id: int | None = None) -> str:
     """Choose the best Discord channel for a bot reply.
@@ -844,6 +946,8 @@ def normalize_message_payload(payload):
                 extracted = normalize_message_payload(payload[key])
                 if extracted is not None:
                     return extracted
+        if any(key in payload for key in ("status", "channel_id", "keyword", "path", "filename")):
+            return json.dumps(payload, ensure_ascii=False)
         text = str(payload)
         if text.startswith("{'output':") or text.startswith("{'content':"):
             return text
@@ -877,7 +981,10 @@ def looks_like_tool_result_json(text):
     try:
         obj = json.loads(stripped)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return False
+        try:
+            obj = ast.literal_eval(stripped)
+        except (TypeError, ValueError, SyntaxError):
+            return False
     return isinstance(obj, dict) and ("status" in obj or "channel_id" in obj or "keyword" in obj or "path" in obj or "filename" in obj)
 
 
@@ -903,23 +1010,65 @@ async def safe_discord_send(channel, payload, label="payload"):
         print(f"Payload type: {type(payload).__name__}, repr: {repr(payload)[:800]}")
 
 
+async def send_generated_image_from_tool(channel, payload):
+    if channel is None or payload is None:
+        return False
+
+    payload_obj = payload
+    if isinstance(payload, str):
+        try:
+            payload_obj = json.loads(payload)
+        except json.JSONDecodeError:
+            payload_obj = None
+    elif not isinstance(payload, dict):
+        payload_obj = None
+
+    if not isinstance(payload_obj, dict):
+        return False
+
+    file_path = payload_obj.get("path") or payload_obj.get("filename")
+    if not file_path:
+        return False
+
+    resolved_path = file_path
+    if not os.path.isabs(resolved_path):
+        resolved_path = os.path.join(os.path.dirname(__file__), resolved_path)
+
+    if not os.path.exists(resolved_path):
+        return False
+
+    try:
+        image_file = discord.File(resolved_path)
+        await channel.send(file=image_file)
+        message_text = str(payload_obj.get("message") or "").strip()
+        if message_text:
+            await channel.send(message_text)
+        return True
+    except Exception as exc:
+        print(f"Failed to send generated image file {resolved_path}: {type(exc).__name__}: {exc}")
+        return False
+
+
 async def send_agent_result(channel, result):
     if result is None:
         return
+
     def find_image_urls_in_text(text):
         if not text:
             return []
-        patterns = [r"https?://\\S+\\.(?:png|jpg|jpeg|gif|webp)(?:\\?[\\w=&]*)?", r"data:image/[^\\s,]+;base64,[A-Za-z0-9+/=\\n\\r]+"]
+        patterns = [
+            r"https?://\S+\.(?:png|jpg|jpeg|gif|webp)(?:\?[\w=&]*)?",
+            r"data:image/[^\s,]+;base64,[A-Za-z0-9+/=\n\r]+",
+        ]
         found = []
         for p in patterns:
             found.extend(re.findall(p, str(text), re.IGNORECASE))
         return list(set(found))
 
+    tool_items = get_result_tool_items(result)
+
     try:
         final_output = getattr(result, "final_output", None)
-
-        # Pre-scan tool items to detect image URLs that will be sent as files
-        tool_items = get_result_tool_items(result)
         image_urls_in_items = set()
         for item in tool_items or []:
             try:
@@ -935,7 +1084,6 @@ async def send_agent_result(channel, result):
                     for u in find_image_urls_in_text(raw):
                         image_urls_in_items.add(u)
 
-        # Clean final_output by removing image urls that will be sent as attachments
         if final_output not in (None, ""):
             final_text = str(final_output)
             final_image_urls = find_image_urls_in_text(final_text)
@@ -949,7 +1097,6 @@ async def send_agent_result(channel, result):
         print(f"Error preparing final_output: {type(exc).__name__}: {exc}")
 
     try:
-        # Now send tool outputs: prefer sending images as files and avoid duplicate text
         for item in tool_items or []:
             if is_channel_selection_tool_result(item):
                 continue
@@ -959,6 +1106,9 @@ async def send_agent_result(channel, result):
                 payload = item
 
             if payload is None:
+                continue
+
+            if await send_generated_image_from_tool(channel, payload):
                 continue
 
             if await safe_send_image_from_tool(channel, payload):
