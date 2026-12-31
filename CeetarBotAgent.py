@@ -1,5 +1,5 @@
 #ceetarbot agent version 1.1
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.mime import message
 import random
 import sys
@@ -43,6 +43,7 @@ DISCORD_CHANNELS = {
 
 SOUL_PATH = os.path.join(os.path.dirname(__file__), "soul.md")
 SOUL_HISTORY_DIR = os.path.join(os.path.dirname(__file__), "soul_history")
+SOUL_DEEPTHOUGHT_THRESHOLD = 20
 THOUGHTS_PATH = os.path.join(os.path.dirname(__file__), "thoughts.md")
 SOUL_REFRESH_SECONDS = 24 * 60 * 60
 
@@ -135,6 +136,49 @@ def archive_soul_version(text, timestamp=None):
     except Exception as exc:
         print(f"Failed to archive soul version: {exc}")
         return None
+
+
+def get_recent_soul_snapshots(limit=SOUL_DEEPTHOUGHT_THRESHOLD):
+    """Return the newest archived soul snapshots in chronological order."""
+    if not os.path.isdir(SOUL_HISTORY_DIR):
+        return []
+
+    paths = glob.glob(os.path.join(SOUL_HISTORY_DIR, "soul_*.md"))
+    paths.sort(key=os.path.getmtime, reverse=True)
+    return list(reversed(paths[:limit]))
+
+
+def summarize_soul_snapshots(paths):
+    """Extract evolving personality, conversation, topic, and learning notes."""
+    section_limits = {
+        "Core personality": 350,
+        "Bot Conversation": 200,
+        "Hot topics": 200,
+        "Auto-learning": 200,
+    }
+    section_pattern = re.compile(
+        r"(?ims)^## (Core personality|Bot Conversation|Hot topics|Auto-learning)\s*\n(.*?)(?=^## |^### |\Z)"
+    )
+    summaries = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as snapshot_file:
+                text = snapshot_file.read()
+        except Exception as exc:
+            print(f"Failed to read soul snapshot {path}: {exc}")
+            continue
+
+        sections = []
+        for match in section_pattern.finditer(text):
+            section_name = match.group(1)
+            body = " ".join(match.group(2).split())[:section_limits[section_name]]
+            if body:
+                sections.append(f"## {section_name}\n{body}")
+        summary = "\n".join(sections)
+        if summary:
+            summaries.append(f"### {os.path.basename(path)}\n{summary}")
+
+    return "\n\n".join(summaries)
 
 
 def default_thoughts_text():
@@ -585,12 +629,13 @@ def soul_refresh_happened_today(mode=None):
 
     patterns = {
         "morning": (
-            r"^### Morning refresh\s*\n- (\d{4}-\d{2}-\d{2})$",
-            r"^### Last refresh\s*\n- (\d{4}-\d{2}-\d{2})$",
+            r"^### Morning refresh\s*\n- (\d{4}-\d{2}-\d{2})(?:\s+.*)?$",
+            r"^### Deepthought refresh\s*\n- (\d{4}-\d{2}-\d{2})(?:\s+.*)?$",
+            r"^### Last refresh\s*\n- (\d{4}-\d{2}-\d{2})(?:\s+.*)?$",
         ),
         "evening": (
-            r"^### Evening refresh\s*\n- (\d{4}-\d{2}-\d{2})$",
-            r"^### Last refresh\s*\n- (\d{4}-\d{2}-\d{2})$",
+            r"^### Evening refresh\s*\n- (\d{4}-\d{2}-\d{2})(?:\s+.*)?$",
+            r"^### Last refresh\s*\n- (\d{4}-\d{2}-\d{2})(?:\s+.*)?$",
         ),
     }
     for pattern in patterns.get(mode, patterns["morning"]):
@@ -598,6 +643,27 @@ def soul_refresh_happened_today(mode=None):
         if match and match.group(1) == today:
             return True
     return False
+
+
+def soul_deepthought_due(now=None):
+    """Return true when a deepthought refresh is at least 20 days overdue."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    soul_text = load_soul_text()
+    match = re.search(
+        r"(?im)^### Deepthought refresh\s*\n- (\d{4}-\d{2}-\d{2})(?:\s+.*)?$",
+        soul_text,
+    )
+    if not match:
+        return True
+
+    try:
+        last_refresh = datetime.strptime(match.group(1), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+
+    return now - last_refresh >= timedelta(days=SOUL_DEEPTHOUGHT_THRESHOLD)
 
 
 def get_soul_refresh_mode(now=None):
@@ -610,7 +676,19 @@ async def maybe_refresh_soul_file(mode=None):
     if mode is None:
         mode = get_soul_refresh_mode()
 
-    if soul_refresh_happened_today(mode=mode):
+    snapshot_paths = []
+    deepthought_mode = False
+    if mode == "morning":
+        all_snapshots = glob.glob(os.path.join(SOUL_HISTORY_DIR, "soul_*.md"))
+        if (
+            len(all_snapshots) > SOUL_DEEPTHOUGHT_THRESHOLD
+            and soul_deepthought_due()
+        ):
+            snapshot_paths = get_recent_soul_snapshots(SOUL_DEEPTHOUGHT_THRESHOLD)
+            deepthought_mode = True
+
+    refresh_marker = "deepthought" if deepthought_mode else mode
+    if soul_refresh_happened_today(mode=refresh_marker):
         return
 
     if not os.path.exists(SOUL_PATH):
@@ -659,6 +737,22 @@ async def maybe_refresh_soul_file(mode=None):
             f"CeetarBot's own recent messages:\n{self_summary}\n\n"
             "Required top-level structure: # CeetarBot soul, Last updated, ## Core personality, ## Bot Conversation, ## Channel map, ## User tendencies, ## Hot topics, ## Auto-learning."
         )
+    elif deepthought_mode:
+        snapshot_summary = summarize_soul_snapshots(snapshot_paths)
+        prompt = (
+            "Perform a deepthought personality update for CeetarBot, using the supplied soul.md snapshots as a longitudinal record. "
+            "Synthesize the recurring personality traits, interests, topics, humor patterns, and genuine long-running obsessions across "
+            "the past 20 archived days. Distinguish durable preferences from temporary bits, seasonal jokes, one-off requests, and noisy "
+            "or unsupported inferences. Update the current soul.md so its personality and topics evolve based on repeated evidence, "
+            "without becoming a list of every past event. Summarize and be concise. Keep useful user tendencies and channel guidance, preserve all existing user "
+            "profile names, and avoid inventing traits where the snapshots provide weak evidence. Keep the document coherent and under ~1000 words. "
+            "Return only the full markdown document, preserving the required section structure.\n\n"
+            f"Current soul.md:\n{current_soul[:3000]}\n\n"
+            f"Longitudinal personality and topic history from the latest {len(snapshot_paths)} snapshots:\n{snapshot_summary}\n\n"
+            f"Recent channel context:\n{history_summary[:6000]}\n\n"
+            f"CeetarBot's recent messages:\n{self_summary}\n\n"
+            "Required sections: # CeetarBot soul, Last updated, ## Core personality, ## Bot Conversation, ## Channel map, ## User tendencies, ## Hot topics, ## Auto-learning."
+        )
     else:
         prompt = (
             "Update the sections of the soul.md file for this bot as needed using the current memory and the long-channel history below. "
@@ -694,7 +788,7 @@ async def maybe_refresh_soul_file(mode=None):
     updated = re.sub(r"^Last updated:.*$", f"Last updated: {now_label}", generated, count=1, flags=re.MULTILINE)
     updated = updated.rstrip()
 
-    marker_name = "Morning refresh" if mode == "morning" else "Evening refresh"
+    marker_name = "Deepthought refresh" if deepthought_mode else ("Morning refresh" if mode == "morning" else "Evening refresh")
     if f"### {marker_name}" not in updated:
         updated = updated + f"\n\n### {marker_name}\n- {now_label}"
     else:
