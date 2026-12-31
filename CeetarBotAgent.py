@@ -42,6 +42,7 @@ DISCORD_CHANNELS = {
 }
 
 SOUL_PATH = os.path.join(os.path.dirname(__file__), "soul.md")
+SOUL_HISTORY_DIR = os.path.join(os.path.dirname(__file__), "soul_history")
 THOUGHTS_PATH = os.path.join(os.path.dirname(__file__), "thoughts.md")
 SOUL_REFRESH_SECONDS = 24 * 60 * 60
 
@@ -114,6 +115,26 @@ def save_soul_text(text):
             soul_file.write(str(text).strip() + "\n")
     except Exception as exc:
         print(f"Failed to save soul context: {exc}")
+
+
+def archive_soul_version(text, timestamp=None):
+    """Keep a local timestamped copy of soul.md for evening personality review."""
+    if not text or not str(text).strip():
+        return None
+
+    if timestamp is None:
+        timestamp = datetime.now(timezone.utc)
+    filename = f"soul_{timestamp.strftime('%Y%m%dT%H%M%SZ')}.md"
+    archive_path = os.path.join(SOUL_HISTORY_DIR, filename)
+
+    try:
+        os.makedirs(SOUL_HISTORY_DIR, exist_ok=True)
+        with open(archive_path, "w", encoding="utf-8") as archive_file:
+            archive_file.write(str(text).strip() + "\n")
+        return archive_path
+    except Exception as exc:
+        print(f"Failed to archive soul version: {exc}")
+        return None
 
 
 def default_thoughts_text():
@@ -696,6 +717,9 @@ async def maybe_refresh_soul_file(mode=None):
             flags=re.MULTILINE,
         )
 
+    if mode == "evening" and current_soul.strip() != updated.strip():
+        archive_soul_version(current_soul)
+
     save_soul_text(updated)
 
 
@@ -929,6 +953,7 @@ async def build_custom_image_prompt(raw_prompt: str) -> str:
 @tool
 async def generate_image(prompt: str, size: str = "1024x1024", quality: str = "medium") -> str:
     """Generate a soul-aware image from a direct user request using the OpenAI Images API."""
+    print(f"image prompt: {prompt}")
     model_name = (os.getenv("IMAGEMODEL") or "gpt-image-2.5-flare").strip()
     try:
         custom_prompt = await build_custom_image_prompt(prompt)
